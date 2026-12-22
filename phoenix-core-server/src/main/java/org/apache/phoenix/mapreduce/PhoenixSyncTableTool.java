@@ -38,6 +38,7 @@ import org.apache.hadoop.mapreduce.lib.output.NullOutputFormat;
 import org.apache.hadoop.util.Tool;
 import org.apache.hadoop.util.ToolRunner;
 import org.apache.phoenix.coprocessor.PhoenixSyncTableRegionScanner;
+import org.apache.phoenix.jdbc.PhoenixConnection;
 import org.apache.phoenix.mapreduce.util.ConnectionUtil;
 import org.apache.phoenix.mapreduce.util.PhoenixConfigurationUtil;
 import org.apache.phoenix.mapreduce.util.PhoenixMapReduceUtil;
@@ -112,7 +113,8 @@ public class PhoenixSyncTableTool extends Configured implements Tool {
   private static final Option TENANT_ID_OPTION =
     new Option("tenant", "tenant-id", true, "Tenant ID for tenant-specific table sync (optional)");
   private static final Option RAW_SCAN_OPTION = new Option("rs", "raw-scan", false,
-    "Enable raw scan mode to include delete markers (optional, disabled by default)");
+    "Enable raw scan mode to include delete markers (optional, disabled by default). Cannot be "
+      + "used in a full run on a table with global indexes");
   private static final Option READ_ALL_VERSIONS_OPTION = new Option("rav", "read-all-versions",
     false,
     "Enable reading all cell versions (optional, disabled by default, reads only latest version)");
@@ -164,6 +166,9 @@ public class PhoenixSyncTableTool extends Configured implements Tool {
    */
   private Job configureAndCreatePhoenixSyncTableJob(PTableType tableType) throws Exception {
     configureTimeoutsAndRetries(configuration);
+    // A duplicate attempt killed between the pre and post writes of an index repair would leave
+    // that index row UNVERIFIED for good, and no later run revisits it.
+    configuration.setBoolean(MRJobConfig.MAP_SPECULATIVE, false);
     setPhoenixSyncTableToolConfiguration(configuration);
     PhoenixMRJobUtil.updateCapacityQueueInfo(configuration);
     Job job = Job.getInstance(configuration, getJobName());
@@ -390,6 +395,29 @@ public class PhoenixSyncTableTool extends Configured implements Tool {
     }
   }
 
+  /**
+   * A full run repairs the indexes of the table on target, so a table with an index that cannot be
+   * repaired is refused here, before a job is submitted that would fail in every mapper attempt. A
+   * dry-run writes nothing and goes on, with a warning that a full run would be refused.
+   */
+  private void validateIndexesCanBeRepaired() throws SQLException, IOException {
+    Properties props = new Properties();
+    if (tenantId != null) {
+      props.setProperty("TenantId", tenantId);
+    }
+    Configuration targetConf = HBaseConfiguration.createClusterConf(configuration, targetZkQuorum);
+    try (Connection connection = ConnectionUtil.getInputConnection(targetConf, props)) {
+      PhoenixSyncTableIndexRepairer.checkSupported(connection.unwrap(PhoenixConnection.class),
+        qTable, isRawScan);
+    } catch (IllegalArgumentException e) {
+      if (!isDryRun) {
+        throw e;
+      }
+      LOGGER.warn("{}. This dry-run goes on, but a full run of the table would be refused.",
+        e.getMessage());
+    }
+  }
+
   private boolean submitPhoenixSyncTableJob() throws Exception {
     if (!isForeground) {
       job.submit();
@@ -497,6 +525,7 @@ public class PhoenixSyncTableTool extends Configured implements Tool {
     populateSyncTableToolAttributes(cmdLine);
     try {
       PTableType tableType = validateAndGetTableType();
+      validateIndexesCanBeRepaired();
       job = configureAndCreatePhoenixSyncTableJob(tableType);
       boolean result = submitPhoenixSyncTableJob();
       return result ? 0 : -1;
