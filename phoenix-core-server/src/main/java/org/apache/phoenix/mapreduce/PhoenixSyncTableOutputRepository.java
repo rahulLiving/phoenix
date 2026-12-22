@@ -34,7 +34,8 @@ import org.apache.phoenix.thirdparty.com.google.common.base.Preconditions;
 /**
  * Repository for managing the PHOENIX_SYNC_TABLE_CHECKPOINT table. This table stores checkpoint
  * information for the PhoenixSyncTableTool, enabling: 1. Mapper Level checkpointing (skip completed
- * mapper regions on restart) 2. Chunk level checkpointing (skip completed chunks)
+ * mapper regions on restart) 2. Chunk level checkpointing (skip completed chunks) 3. Row key level
+ * checkpointing (skip completed keys in row-key mode)
  */
 public class PhoenixSyncTableOutputRepository {
 
@@ -248,6 +249,59 @@ public class PhoenixSyncTableOutputRepository {
             new PhoenixSyncTableCheckpointOutputRow.Builder().setStartRowKey(rawStartKey)
               .setEndRowKey(endRowKey).build();
           results.add(row);
+        }
+      }
+    }
+    return results;
+  }
+
+  /**
+   * Queries for processed row keys and ranges (row-key mode). Used by PhoenixSyncTableInputFormat
+   * to drop the ones a previous run already handled. A ROW checkpoint stores its range as
+   * START_ROW_KEY and END_ROW_KEY, and a single key has both equal.
+   * @param tableName     Source table name
+   * @param targetCluster Target cluster ZK quorum
+   * @param fromTime      Start timestamp
+   * @param toTime        End timestamp
+   * @param tenantId      Tenant ID
+   * @param isDryRun      When false (repair mode), only VERIFIED or REPAIRED ranges are returned.
+   *                      When true, every checkpointed range is returned.
+   * @return Ranges already processed, in no particular order
+   */
+  List<RowKeyRange> getProcessedRowRanges(String tableName, String targetCluster, Long fromTime,
+    Long toTime, String tenantId, boolean isDryRun) throws SQLException {
+    StringBuilder queryBuilder = new StringBuilder();
+    queryBuilder.append("SELECT START_ROW_KEY, END_ROW_KEY FROM " + SYNC_TABLE_CHECKPOINT_TABLE_NAME
+      + " WHERE TABLE_NAME = ? AND TARGET_CLUSTER = ? "
+      + " AND TYPE = ? AND FROM_TIME = ? AND TO_TIME = ?");
+
+    // Conditionally build TENANT_ID clause based on whether tenantId is null
+    if (tenantId == null) {
+      queryBuilder.append(" AND TENANT_ID IS NULL");
+    } else {
+      queryBuilder.append(" AND TENANT_ID = ?");
+    }
+
+    // In repair mode: only skip ranges that are fully done (VERIFIED or REPAIRED).
+    if (!isDryRun) {
+      queryBuilder.append(" AND STATUS IN ('VERIFIED', 'REPAIRED')");
+    }
+
+    List<RowKeyRange> results = new ArrayList<>();
+    try (PreparedStatement ps = connection.prepareStatement(queryBuilder.toString())) {
+      int paramIndex = 1;
+      ps.setString(paramIndex++, tableName);
+      ps.setString(paramIndex++, targetCluster);
+      ps.setString(paramIndex++, Type.ROW.name());
+      ps.setLong(paramIndex++, fromTime);
+      ps.setLong(paramIndex++, toTime);
+      // Only bind tenantId parameter if non-null
+      if (tenantId != null) {
+        ps.setString(paramIndex, tenantId);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          results.add(RowKeyRange.of(rs.getBytes("START_ROW_KEY"), rs.getBytes("END_ROW_KEY")));
         }
       }
     }

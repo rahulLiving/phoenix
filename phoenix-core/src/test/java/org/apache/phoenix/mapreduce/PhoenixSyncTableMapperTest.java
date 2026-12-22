@@ -21,11 +21,17 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.util.Bytes;
+import org.apache.phoenix.mapreduce.PhoenixSyncTableCheckpointOutputRow.Status;
+import org.apache.phoenix.mapreduce.PhoenixSyncTableChunkRepairer.ChunkRepairResult;
+import org.apache.phoenix.mapreduce.PhoenixSyncTableChunkRepairer.DriftCounters;
+import org.apache.phoenix.mapreduce.PhoenixSyncTableMapper.SyncCounters;
 import org.apache.phoenix.query.KeyRange;
 import org.junit.Before;
 import org.junit.Test;
@@ -508,5 +514,115 @@ public class PhoenixSyncTableMapperTest {
     List<PhoenixSyncTableCheckpointOutputRow> chunks = new ArrayList<>();
     chunks.add(createChunk(Bytes.toBytes("a"), Bytes.toBytes("g")));
     assertFalse(mapper.shouldStartKeyBeInclusive(mapperStart, chunks));
+  }
+
+  @Test
+  public void testClassifyKeyOutcomeWithoutDriftIsVerifiedInBothModes() {
+    // completed() reports REPAIRED even when nothing drifted, so the drift decides
+    ChunkRepairResult result = ChunkRepairResult.completed(new DriftCounters());
+    assertEquals(ChunkRepairResult.Status.REPAIRED, result.status);
+    assertEquals(Status.VERIFIED, PhoenixSyncTableMapper.classifyKeyOutcome(result, false));
+    assertEquals(Status.VERIFIED, PhoenixSyncTableMapper.classifyKeyOutcome(result, true));
+  }
+
+  @Test
+  public void testClassifyKeyOutcomeRepairModeWithDrift() {
+    DriftCounters cellOnly = new DriftCounters();
+    cellOnly.cellsDifferentOnTarget = 1;
+    assertEquals("Cell-level drift that was repaired", Status.REPAIRED,
+      PhoenixSyncTableMapper.classifyKeyOutcome(ChunkRepairResult.completed(cellOnly), false));
+
+    DriftCounters cannotRepair = new DriftCounters();
+    cannotRepair.rowsMissingOnTarget = 1;
+    cannotRepair.rowsCannotRepair = 1;
+    assertEquals("A row that cannot be repaired", Status.UNREPAIRABLE,
+      PhoenixSyncTableMapper.classifyKeyOutcome(ChunkRepairResult.completed(cannotRepair), false));
+  }
+
+  @Test
+  public void testClassifyKeyOutcomeDryRunWithDriftIsMismatched() {
+    DriftCounters missing = new DriftCounters();
+    missing.rowsMissingOnTarget = 1;
+    DriftCounters extra = new DriftCounters();
+    extra.rowsExtraOnTarget = 1;
+    DriftCounters different = new DriftCounters();
+    different.rowsDifferentOnTarget = 1;
+    for (DriftCounters drift : new DriftCounters[] { missing, extra, different }) {
+      assertEquals(Status.MISMATCHED,
+        PhoenixSyncTableMapper.classifyKeyOutcome(ChunkRepairResult.completed(drift), true));
+    }
+  }
+
+  @Test
+  public void testClassifyKeyOutcomeFailureIsRepairFailedWhateverTheDrift() {
+    // A dry-run read that failed must not look MISMATCHED (or VERIFIED): the key was not compared
+    DriftCounters partial = new DriftCounters();
+    partial.rowsMissingOnTarget = 1;
+    for (DriftCounters drift : new DriftCounters[] { new DriftCounters(), partial }) {
+      ChunkRepairResult failed = ChunkRepairResult.failed(drift, new IOException("simulated"));
+      assertEquals(Status.REPAIR_FAILED, PhoenixSyncTableMapper.classifyKeyOutcome(failed, true));
+      assertEquals(Status.REPAIR_FAILED, PhoenixSyncTableMapper.classifyKeyOutcome(failed, false));
+    }
+  }
+
+  @Test
+  public void testKeyCounterMapsEachStatusToItsCounter() {
+    assertEquals(SyncCounters.KEYS_VERIFIED, PhoenixSyncTableMapper.keyCounter(Status.VERIFIED));
+    assertEquals(SyncCounters.KEYS_MISMATCHED,
+      PhoenixSyncTableMapper.keyCounter(Status.MISMATCHED));
+    assertEquals(SyncCounters.KEYS_REPAIRED, PhoenixSyncTableMapper.keyCounter(Status.REPAIRED));
+    assertEquals(SyncCounters.KEYS_UNREPAIRABLE,
+      PhoenixSyncTableMapper.keyCounter(Status.UNREPAIRABLE));
+    assertEquals(SyncCounters.KEYS_REPAIR_FAILED,
+      PhoenixSyncTableMapper.keyCounter(Status.REPAIR_FAILED));
+  }
+
+  @Test
+  public void testShouldWriteKeyCheckpointSkipsOnlyAFailedDryRun() {
+    for (Status status : Status.values()) {
+      assertTrue("Repair mode checkpoints " + status,
+        PhoenixSyncTableMapper.shouldWriteKeyCheckpoint(status, false));
+      assertEquals("Dry-run checkpoints " + status + " unless the read failed",
+        status != Status.REPAIR_FAILED,
+        PhoenixSyncTableMapper.shouldWriteKeyCheckpoint(status, true));
+    }
+  }
+
+  @Test
+  public void testInclusiveEndOfRecoversTheEndOfAClosedRange() {
+    byte[] key = { 'a', 0x00, (byte) 0xFF };
+    assertArrayEquals("A key is the range [K, K]", key,
+      PhoenixSyncTableMapper.inclusiveEndOf(closedRange(key, key)));
+
+    byte[] lo = Bytes.toBytes("b");
+    byte[] hi = Bytes.toBytes("f");
+    assertArrayEquals(hi, PhoenixSyncTableMapper.inclusiveEndOf(closedRange(lo, hi)));
+
+    byte[] hiEndingInZero = { 'f', 0x00 };
+    assertArrayEquals("Only the one appended 0x00 is stripped", hiEndingInZero,
+      PhoenixSyncTableMapper.inclusiveEndOf(closedRange(lo, hiEndingInZero)));
+  }
+
+  @Test
+  public void testInclusiveEndOfRejectsARangeThatIsNotClosed() {
+    byte[] a = Bytes.toBytes("a");
+    byte[] z = Bytes.toBytes("z");
+    assertRejected("A region window [a, zz) does not end in 0x00",
+      KeyRange.getKeyRange(a, Bytes.toBytes("zz")));
+    assertRejected("An unbounded lower end is not a row-key range",
+      KeyRange.getKeyRange(HConstants.EMPTY_START_ROW, Bytes.add(z, new byte[] { 0 })));
+  }
+
+  private static KeyRange closedRange(byte[] lo, byte[] hi) {
+    return KeyRange.getKeyRange(lo, Bytes.add(hi, new byte[] { 0 }));
+  }
+
+  private static void assertRejected(String why, KeyRange keyRange) {
+    try {
+      PhoenixSyncTableMapper.inclusiveEndOf(keyRange);
+      fail(why);
+    } catch (IllegalStateException e) {
+      assertTrue(e.getMessage(), e.getMessage().contains("hi + 0x00"));
+    }
   }
 }

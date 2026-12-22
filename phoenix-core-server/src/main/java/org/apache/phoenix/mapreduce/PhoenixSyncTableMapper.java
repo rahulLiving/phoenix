@@ -64,6 +64,9 @@ public class PhoenixSyncTableMapper
 
   private static final Logger LOGGER = LoggerFactory.getLogger(PhoenixSyncTableMapper.class);
 
+  /** In row-key mode, log progress once per this many keys. */
+  private static final int KEY_PROGRESS_LOG_INTERVAL = 100;
+
   public enum SyncCounters {
     MAPPERS_VERIFIED,
     MAPPERS_MISMATCHED,
@@ -75,6 +78,11 @@ public class PhoenixSyncTableMapper
     CHUNKS_REPAIRED,
     CHUNKS_UNREPAIRABLE,
     CHUNKS_REPAIR_FAILED,
+    KEYS_VERIFIED,
+    KEYS_MISMATCHED,
+    KEYS_REPAIRED,
+    KEYS_UNREPAIRABLE,
+    KEYS_REPAIR_FAILED,
     CHECKPOINT_WRITE_FAILED,
     SOURCE_ROWS_PROCESSED,
     TARGET_ROWS_PROCESSED,
@@ -96,6 +104,7 @@ public class PhoenixSyncTableMapper
   private long chunkSizeBytes;
   private boolean isRawScan;
   private boolean isReadAllVersions;
+  private boolean isRowKeyMode;
   private Configuration conf;
   private Connection sourceConnection;
   private Connection targetConnection;
@@ -122,6 +131,7 @@ public class PhoenixSyncTableMapper
       isRawScan = PhoenixSyncTableTool.getPhoenixSyncTableRawScan(conf);
       isReadAllVersions = PhoenixSyncTableTool.getPhoenixSyncTableReadAllVersions(conf);
       int repairBatchSize = PhoenixSyncTableTool.getPhoenixSyncTableRepairBatchSize(conf);
+      isRowKeyMode = PhoenixSyncTableTool.isPhoenixSyncTableRowKeyMode(conf);
       extractRegionBoundariesFromSplit(context);
       sourceConnection = ConnectionUtil.getInputConnection(conf);
       pTable = sourceConnection.unwrap(PhoenixConnection.class).getTable(tableName);
@@ -132,6 +142,7 @@ public class PhoenixSyncTableMapper
       chunkRepairer = new PhoenixSyncTableChunkRepairer(sourceConnection, targetConnection, pTable,
         physicalTableName, tableName, fromTime, toTime, isRawScan, isReadAllVersions,
         repairBatchSize);
+      chunkRepairer.setQuietPerCallLogging(isRowKeyMode);
     } catch (Exception e) {
       tryClosingResources();
       throw new RuntimeException(
@@ -156,7 +167,10 @@ public class PhoenixSyncTableMapper
         tableName));
     }
 
-    if (split.isCoalesced()) {
+    if (isRowKeyMode) {
+      LOGGER.info("Mapper processing split with {} row keys or ranges for table {}",
+        regionKeyRanges.size(), tableName);
+    } else if (split.isCoalesced()) {
       LOGGER.info("Mapper processing coalesced split with {} regions for table {}",
         regionKeyRanges.size(), tableName);
     } else {
@@ -188,6 +202,9 @@ public class PhoenixSyncTableMapper
    * visibility instead of jumping from 0% to 100% only when the whole split completes. Gets already
    * processed chunks from checkpoint table, resumes from check pointed progress and records final
    * status for chunks & mapper (VERIFIED/MISMATCHED).
+   * <p>
+   * In row-key mode each record is one operator-supplied row key or range instead of a region, and
+   * is handled by {@link #processRowRange}.
    */
   @Override
   protected void map(NullWritable key, DBInputFormat.NullDBWritable value, Context context)
@@ -200,6 +217,11 @@ public class PhoenixSyncTableMapper
     }
     try {
       KeyRange keyRange = regionKeyRanges.get(currentRangeIndex++);
+      if (isRowKeyMode) {
+        processRowRange(keyRange.getLowerRange(), inclusiveEndOf(keyRange), context);
+        logKeyProgress();
+        return;
+      }
       byte[] regionStart = keyRange.getLowerRange();
       byte[] regionEnd = keyRange.getUpperRange();
       LOGGER.info("Processing region {}/{} [{}, {}) from split for table {}", currentRangeIndex,
@@ -867,9 +889,146 @@ public class PhoenixSyncTableMapper
   }
 
   /**
-   * Writes a chunk-level checkpoint row and bumps the matching outcome counter. The outcome counter
-   * is bumped only after a successful checkpoint write, so on-disk audit and in-memory counters
-   * stay in sync.
+   * Recovers the inclusive end of a row-key-mode split range. The input format scans the closed
+   * range [lo, hi] as {@code [lo, hi + 0x00)}, the HBase form of an inclusive stop, so hi is the
+   * upper bound minus its last byte. A single key K is the range [K, K]. Anything else was not
+   * built by row-key mode, and repairing it would silently check the wrong rows. An inverted pair
+   * never gets here: {@code KeyRange} turns it into the empty range, which fails the same check.
+   */
+  static byte[] inclusiveEndOf(KeyRange keyRange) {
+    byte[] lower = keyRange.getLowerRange();
+    byte[] upper = keyRange.getUpperRange();
+    if (lower.length == 0 || upper.length == 0 || upper[upper.length - 1] != 0) {
+      throw new IllegalStateException(
+        String.format("Row-key mode expected a range [lo, hi + 0x00) but got [%s, %s)",
+          Bytes.toStringBinary(lower), Bytes.toStringBinary(upper)));
+    }
+    return Bytes.head(upper, upper.length - 1);
+  }
+
+  /**
+   * Maps a single-key {@link ChunkRepairResult} onto the key's checkpoint status. A failed read or
+   * write is REPAIR_FAILED. A key with no drift is VERIFIED, which includes a key absent on both
+   * clusters: the merge-walk finds nothing to compare. With drift, dry-run reports MISMATCHED and
+   * repair reports UNREPAIRABLE when any row could not be repaired, else REPAIRED.
+   */
+  static PhoenixSyncTableCheckpointOutputRow.Status classifyKeyOutcome(ChunkRepairResult result,
+    boolean isDryRun) {
+    if (result.status == ChunkRepairResult.Status.REPAIR_FAILED) {
+      return PhoenixSyncTableCheckpointOutputRow.Status.REPAIR_FAILED;
+    }
+    if (!result.drift.hasDrift()) {
+      return PhoenixSyncTableCheckpointOutputRow.Status.VERIFIED;
+    }
+    if (isDryRun) {
+      return PhoenixSyncTableCheckpointOutputRow.Status.MISMATCHED;
+    }
+    return result.status == ChunkRepairResult.Status.UNREPAIRABLE
+      ? PhoenixSyncTableCheckpointOutputRow.Status.UNREPAIRABLE
+      : PhoenixSyncTableCheckpointOutputRow.Status.REPAIRED;
+  }
+
+  /** The job counter that counts keys ending in {@code status}. */
+  static SyncCounters keyCounter(PhoenixSyncTableCheckpointOutputRow.Status status) {
+    switch (status) {
+      case VERIFIED:
+        return SyncCounters.KEYS_VERIFIED;
+      case MISMATCHED:
+        return SyncCounters.KEYS_MISMATCHED;
+      case REPAIRED:
+        return SyncCounters.KEYS_REPAIRED;
+      case UNREPAIRABLE:
+        return SyncCounters.KEYS_UNREPAIRABLE;
+      case REPAIR_FAILED:
+        return SyncCounters.KEYS_REPAIR_FAILED;
+      default:
+        throw new IllegalStateException("Unexpected key status: " + status);
+    }
+  }
+
+  /**
+   * Whether a key's outcome gets a checkpoint row. Every outcome does, except a failed dry-run
+   * read. A dry-run re-run skips every checkpointed key whatever its status, so a checkpoint for a
+   * failed read would hide a key that was never actually compared. Repair mode does write
+   * REPAIR_FAILED, because its re-run only skips VERIFIED and REPAIRED keys.
+   */
+  static boolean shouldWriteKeyCheckpoint(PhoenixSyncTableCheckpointOutputRow.Status status,
+    boolean isDryRun) {
+    return !(isDryRun && status == PhoenixSyncTableCheckpointOutputRow.Status.REPAIR_FAILED);
+  }
+
+  /**
+   * Compares and repairs one row key or key range as a single chunk, inclusive at both ends:
+   * {@code repair()} scans [start, end] on both clusters, so one side may return no row and the
+   * other one. A key is the range [K, K]. The result is classified, its drift is added to the job
+   * counters, and a {@code Type.ROW} checkpoint with START=start and END=end is written (see
+   * {@link #shouldWriteKeyCheckpoint}). The checkpoint COUNTERS string carries 0 source and target
+   * rows, since no chunk hash is taken in this mode.
+   * @param start   First row key of the range
+   * @param end     Last row key of the range, included
+   * @param context Mapper context for counters and progress
+   */
+  private void processRowRange(byte[] start, byte[] end, Context context) throws SQLException {
+    Timestamp startTime = new Timestamp(System.currentTimeMillis());
+    ChunkRepairRequest request =
+      new ChunkRepairRequest(start, end, start, end, true, true, 0L, 0L, startTime, isDryRun);
+    ChunkRepairResult result = chunkRepairer.repair(request, context::progress);
+    DriftCounters drift = result.drift;
+    addDriftToCounters(drift, context);
+
+    PhoenixSyncTableCheckpointOutputRow.Status status = classifyKeyOutcome(result, isDryRun);
+    SyncCounters outcomeCounter = keyCounter(status);
+    if (!shouldWriteKeyCheckpoint(status, isDryRun)) {
+      LOGGER.warn(
+        "Dry-run read failed for row range [{}, {}] on table {}. No checkpoint is written, so a "
+          + "re-run reads it again.",
+        Bytes.toStringBinary(start), Bytes.toStringBinary(end), tableName);
+      context.getCounter(outcomeCounter).increment(1);
+      return;
+    }
+    String counters = PhoenixSyncTableCheckpointOutputRow.CounterFormatter.formatChunk(0L, 0L,
+      drift.rowsMissingOnTarget, drift.rowsExtraOnTarget, drift.rowsDifferentOnTarget,
+      drift.rowsCannotRepair, drift.cellsMissingOnTarget, drift.cellsExtraOnTarget,
+      drift.cellsDifferentOnTarget);
+    writeChunkCheckpoint(
+      new PhoenixSyncTableCheckpointOutputRow.Builder().setTableName(tableName)
+        .setTargetCluster(targetZkQuorum).setType(PhoenixSyncTableCheckpointOutputRow.Type.ROW)
+        .setFromTime(fromTime).setToTime(toTime).setTenantId(tenantId).setIsDryRun(isDryRun)
+        .setStartRowKey(start).setEndRowKey(end).setStatus(status).setExecutionStartTime(startTime)
+        .setExecutionEndTime(result.endTime).setCounters(counters).build(),
+      outcomeCounter, context);
+  }
+
+  /** Adds every drift field to its job counter. Fields a mode never produces are zero. */
+  private void addDriftToCounters(DriftCounters drift, Context context) {
+    context.getCounter(SyncCounters.ROWS_MISSING_ON_TARGET).increment(drift.rowsMissingOnTarget);
+    context.getCounter(SyncCounters.ROWS_EXTRA_ON_TARGET).increment(drift.rowsExtraOnTarget);
+    context.getCounter(SyncCounters.ROWS_DIFFERENT_ON_TARGET)
+      .increment(drift.rowsDifferentOnTarget);
+    context.getCounter(SyncCounters.ROWS_CANNOT_REPAIR).increment(drift.rowsCannotRepair);
+    context.getCounter(SyncCounters.CELLS_MISSING_ON_TARGET).increment(drift.cellsMissingOnTarget);
+    context.getCounter(SyncCounters.CELLS_EXTRA_ON_TARGET).increment(drift.cellsExtraOnTarget);
+    context.getCounter(SyncCounters.CELLS_DIFFERENT_ON_TARGET)
+      .increment(drift.cellsDifferentOnTarget);
+  }
+
+  /**
+   * Logs how many keys or ranges of this split are done, every {@link #KEY_PROGRESS_LOG_INTERVAL}
+   * and at the last one. Row-key mode demotes the per-call repair lines to DEBUG, so this is the
+   * INFO progress signal.
+   */
+  private void logKeyProgress() {
+    int total = regionKeyRanges.size();
+    if (currentRangeIndex % KEY_PROGRESS_LOG_INTERVAL == 0 || currentRangeIndex == total) {
+      LOGGER.info("Processed {}/{} row keys or ranges from split for table {}", currentRangeIndex,
+        total, tableName);
+    }
+  }
+
+  /**
+   * Writes a chunk or row-key checkpoint row and bumps the matching outcome counter. The outcome
+   * counter is bumped only after a successful checkpoint write, so on-disk audit and in-memory
+   * counters stay in sync.
    * <p>
    * If the checkpoint write throws {@link SQLException}, the failure is logged and the
    * {@link SyncCounters#CHECKPOINT_WRITE_FAILED} counter is bumped, but the exception is NOT
@@ -890,9 +1049,9 @@ public class PhoenixSyncTableMapper
       context.getCounter(outcomeCounter).increment(1);
     } catch (SQLException e) {
       LOGGER.error(
-        "Failed to write {} checkpoint for chunk source=[{}, {}] on table {}: target data "
-          + "was mutated during the merge, but no checkpoint row will exist for this chunk. "
-          + "CHECKPOINT_WRITE_FAILED counter is incremented; mapper continues.",
+        "Failed to write {} checkpoint for chunk/key source=[{}, {}] on table {}. No checkpoint "
+          + "row will exist for it, so a re-run reads it again. CHECKPOINT_WRITE_FAILED counter "
+          + "is incremented; mapper continues.",
         row.getStatus(), Bytes.toStringBinary(row.getStartRowKey()),
         Bytes.toStringBinary(row.getEndRowKey()), tableName, e);
       context.getCounter(SyncCounters.CHECKPOINT_WRITE_FAILED).increment(1);
